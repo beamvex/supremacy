@@ -423,3 +423,83 @@ fn gal_build_cancel_leaves_the_slot_free() {
     assert_eq!(r.r8(usize::from(m) + game::M_TYPE), 0); // uncommitted
     assert_eq!(r.r16(usize::from(f) + 0x36), 0x3E8); // funds untouched
 }
+
+/// The faction record (`REC_BASE + REC_COUNT * 0x3A`, the `cs:0x5E3A`
+/// accessor) the levy and the disaster act on.
+fn faction(r: &mut Rig) -> u16 {
+    r.r16(game::REC_BASE)
+        .wrapping_add(r.r16(game::REC_COUNT).wrapping_mul(0x3A))
+}
+
+#[test]
+fn tribute_max_runs_the_levy() {
+    // Each word of the alias pair: the `cs:0x7A11` offset and `0xE761`.
+    for t in [0x7A11u16, 0xE761] {
+        let mut r = Rig::new();
+        let f = faction(&mut r);
+        r.w16(usize::from(f) + game::F_FOOD, 0x800);
+        r.w16(usize::from(f) + game::F_FUEL, 0x500);
+        game::dispatch_action(&mut r.ctx(), t);
+        // asm 0x37A11–0x37A44 (lines 109638–109657): food gives up 0x186,
+        // then fuel is written from the post-levy food less 0x384, not
+        // from the old fuel.
+        let food = 0x800 - 0x186;
+        assert_eq!(r.r16(usize::from(f) + game::F_FOOD), food);
+        assert_eq!(r.r16(usize::from(f) + game::F_FUEL), food - 0x384);
+        assert!(!r.host.0.iter().any(|c| matches!(c, Call::Native(_))));
+    }
+}
+
+#[test]
+fn tribute_max_clamps_at_zero() {
+    let mut r = Rig::new();
+    let f = faction(&mut r);
+    r.w16(usize::from(f) + game::F_FOOD, 0x100); // below the 0x186 take
+    r.w16(usize::from(f) + game::F_FUEL, 0x500);
+    game::dispatch_action(&mut r.ctx(), 0xE761);
+    assert_eq!(r.r16(usize::from(f) + game::F_FOOD), 0);
+    assert_eq!(r.r16(usize::from(f) + game::F_FUEL), 0);
+}
+
+#[test]
+fn tribute_ok_runs_the_disaster() {
+    // Each word of the alias pair: the `cs:0x7A45` offset and `0xE795`.
+    for t in [0x7A45u16, 0xE795] {
+        let mut r = Rig::new();
+        let f = faction(&mut r);
+        r.w16(usize::from(f) + game::F_FOOD, 0x1234);
+        r.w16(usize::from(f) + game::F_FUEL, 0x0777);
+        r.w16(game::DIRTY1, 0x0100);
+        // Two fleet records, both filled with 0xAA. The first is linked
+        // to the faction (`+2` word); the second's `+2` stays 0xAAAA, so
+        // it is not. The link is written after the fill, which covers +2.
+        let linked = game::FLEET_BASE;
+        let other = game::FLEET_BASE + game::FLEET_STRIDE;
+        for o in 0..8 {
+            r.w8(linked + o, 0xAA);
+            r.w8(other + o, 0xAA);
+        }
+        r.w16(linked + 2, f);
+        game::dispatch_action(&mut r.ctx(), t);
+        assert_eq!(r.r16(usize::from(f) + game::F_FOOD), 0x1234 >> 1);
+        assert_eq!(r.r16(usize::from(f) + game::F_FUEL), 0x0777 >> 1);
+        assert_eq!(r.r16(game::DIRTY1), 0x0101); // bit 0 set, rest kept
+        for o in 0..8 {
+            assert_eq!(r.r8(linked + o), 0); // unlinked
+            assert_eq!(r.r8(other + o), 0xAA); // not this faction's
+        }
+        assert!(!r.host.0.iter().any(|c| matches!(c, Call::Native(_))));
+    }
+}
+
+#[test]
+fn hotspot_click_runs_the_levy() {
+    let mut r = Rig::new();
+    let f = faction(&mut r);
+    r.w16(usize::from(f) + game::F_FOOD, 0x800);
+    hotspot(&mut r, 0xE761); // the MAX record's shipped action word
+    r.w16(game::BUTTONS, 1);
+    game::menu_service(&mut r.ctx());
+    assert_eq!(r.r16(usize::from(f) + game::F_FOOD), 0x800 - 0x186);
+    assert!(!r.host.0.iter().any(|c| matches!(c, Call::Native(_))));
+}
